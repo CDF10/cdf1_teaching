@@ -756,6 +756,7 @@ class PourEmitter:
         self._next_radius = None
         self._path_done = False
         self._start_time = None
+        self._stopped = False
 
     def _update_position(self, time):
         if self.path is None:
@@ -774,10 +775,15 @@ class PourEmitter:
     @property
     def finished(self):
         return (
-            self.emitted_mass >= self.total_mass
+            self._stopped
+            or self.emitted_mass >= self.total_mass
             or self.emitted_count >= self.max_grains
             or self._path_done
         )
+
+    def stop_emitting(self):
+        """Stop releasing new grains while leaving existing grains in flight."""
+        self._stopped = True
 
     def outlet_height(self, system):
         if not self.follow_pile or system.count == 0:
@@ -901,6 +907,7 @@ class ParticleSystem:
         self.drag = drag
         self.time = 0.0
         self.dt = self.material.time_step()
+        self._vibration_bursts = []
 
         walls = []
         if ground:
@@ -1015,6 +1022,93 @@ class ParticleSystem:
         factor = 3.0 * mat.air_density * cd * speed / (4.0 * mat.density * d)
         return -factor[:, None] * self.v
 
+    def add_vibration_burst(
+        self, points_xy, frequency, acceleration_ratio, cycles, influence_radius,
+        lateral_ratio=0.75,
+    ):
+        """Schedule a localized vertical-and-lateral vibration burst in SI units."""
+        points_xy = np.asarray(points_xy, dtype=float).reshape(-1, 2)
+        frequency = float(frequency)
+        acceleration_ratio = float(acceleration_ratio)
+        cycles = int(cycles)
+        influence_radius = float(influence_radius)
+        lateral_ratio = float(lateral_ratio)
+        if len(points_xy) == 0 or not np.isfinite(points_xy).all():
+            raise ValueError("At least one finite vibration point is required.")
+        if not math.isfinite(frequency) or frequency <= 0.0:
+            raise ValueError("Vibration frequency must be positive and finite.")
+        if not math.isfinite(acceleration_ratio) or acceleration_ratio < 0.0:
+            raise ValueError("Vibration intensity must be finite and non-negative.")
+        if cycles < 1:
+            raise ValueError("A vibration burst must contain at least one cycle.")
+        if not math.isfinite(influence_radius) or influence_radius <= 0.0:
+            raise ValueError("Vibration influence radius must be positive and finite.")
+        if not math.isfinite(lateral_ratio) or lateral_ratio < 0.0:
+            raise ValueError("Lateral vibration ratio must be finite and non-negative.")
+        if self.count == 0:
+            return False
+
+        self._vibration_bursts.append({
+            "points": points_xy.copy(),
+            "frequency": frequency,
+            "acceleration": acceleration_ratio * self.material.gravity,
+            "start": self.time,
+            "duration": cycles / frequency,
+            "radius": influence_radius,
+            "lateral_ratio": lateral_ratio,
+        })
+        return True
+
+    def active_vibration_count(self, time=None):
+        """Number of scheduled vibration bursts active at `time`."""
+        time = self.time if time is None else float(time)
+        return sum(
+            burst["start"] <= time < burst["start"] + burst["duration"]
+            for burst in self._vibration_bursts
+        )
+
+    def _vibration_acceleration(self, time):
+        if not self._vibration_bursts or self.count == 0:
+            return np.zeros((self.count, 3))
+
+        acceleration = np.zeros((self.count, 3))
+        live_bursts = []
+        xy = self.x[:, :2]
+        for burst in self._vibration_bursts:
+            elapsed = time - burst["start"]
+            if elapsed < 0.0:
+                live_bursts.append(burst)
+                continue
+            if elapsed >= burst["duration"]:
+                continue
+            live_bursts.append(burst)
+
+            radius = burst["radius"]
+            sigma = radius / 3.0
+            delta = xy[:, None, :] - burst["points"][None, :, :]
+            distance_squared = np.einsum("ijk,ijk->ij", delta, delta)
+            weights = np.exp(-0.5 * distance_squared / (sigma * sigma))
+            weights[distance_squared > radius * radius] = 0.0
+            spatial_weight = weights.sum(axis=1)
+            distance = np.sqrt(distance_squared)
+            directions = delta / np.maximum(distance, 1e-12)[:, :, None]
+            lateral_direction = np.einsum("ij,ijk->ik", weights, directions)
+            spatial_weight = np.minimum(spatial_weight, 1.0)
+            lateral_magnitude = np.linalg.norm(lateral_direction, axis=1)
+            lateral_direction /= np.maximum(lateral_magnitude, 1.0)[:, None]
+
+            phase = 2.0 * math.pi * burst["frequency"] * elapsed
+            envelope = math.sin(math.pi * elapsed / burst["duration"]) ** 2
+            # Overlapping points expand coverage without unbounded acceleration.
+            signal = burst["acceleration"] * math.sin(phase) * envelope
+            acceleration[:, 2] += signal * spatial_weight
+            acceleration[:, :2] += (
+                signal * burst["lateral_ratio"] * lateral_direction
+            )
+
+        self._vibration_bursts = live_bursts
+        return acceleration
+
     def _overlapping_pairs(self):
         if len(self._x_ref) != self.count or (
             float(np.abs(self.x - self._x_ref).max()) > 0.5 * self.verlet_margin
@@ -1030,7 +1124,7 @@ class ParticleSystem:
         touch = dist < self.r[i] + self.r[j]
         return i[touch], j[touch], d[touch], dist[touch]
 
-    def _compute_accelerations(self):
+    def _compute_accelerations(self, time=None):
         mat = self.material
         n = self.count
         force = np.zeros((n, 3))
@@ -1113,6 +1207,8 @@ class ParticleSystem:
         acc[:, 2] -= mat.gravity
         if self.drag:
             acc += self._drag_acceleration()
+        evaluation_time = self.time if time is None else time
+        acc += self._vibration_acceleration(evaluation_time)
         ang_acc = torque / self.inertia[:, None]
         return acc, ang_acc
 
@@ -1129,7 +1225,7 @@ class ParticleSystem:
         self.v += 0.5 * dt * self._acc
         self.w += 0.5 * dt * self._ang_acc
         self.x += dt * self.v
-        self._acc, self._ang_acc = self._compute_accelerations()
+        self._acc, self._ang_acc = self._compute_accelerations(self.time + dt)
         self.v += 0.5 * dt * self._acc
         self.w += 0.5 * dt * self._ang_acc
         self.time += dt
@@ -2064,37 +2160,206 @@ def grain_pour_along_curve(curve, drop_height=10.0, outlet_diameter=3.0, outlet_
 
 def gh_pour(run, reset, drop_height=10.0, outlet_diameter=3.0, total_mass=0.3,
             grain_radius=None, steps_per_solve=200, follow_pile=True,
-            key="cdf_sand_pour", show_spheres=True):
+            key="cdf_sand_pour", show_spheres=True, finish_pour_button=False):
     """
     Grasshopper driver for the grain simulation: keeps it in
     scriptcontext.sticky and advances it each time a Timer recomputes.
 
-    Inputs Run (toggle), Reset (button), drop height / outlet diameter /
-    grain radius in model units, total mass in kg.
+    Inputs Run (toggle), Reset and Finish Pour (buttons), drop height /
+    outlet diameter / grain radius in model units, total mass in kg.
     Returns (points, sphere_mesh, profile_curve, status_text).
     """
     _require_rhino()
     s = model_scale()
     params = (drop_height, outlet_diameter, total_mass, grain_radius, follow_pile, s)
     state = sc.sticky.get(key)
-    if reset or state is None or state["params"] != params:
+    new_state = (
+        reset
+        or state is None
+        or state["params"] != params
+        or state.get("vibration_version") != 3
+    )
+    if new_state:
         mat = _material_for(grain_radius if grain_radius is not None else 0.004 * s, s, None)
         emitter = PourEmitter((0.0, 0.0), drop_height / s, outlet_diameter / s, None,
                               total_mass, follow_pile=follow_pile, material=mat)
-        state = {"sim": Simulation(mat, [emitter]), "params": params}
+        state = {
+            "sim": Simulation(mat, [emitter]),
+            "params": params,
+            "vibration_version": 3,
+            "beat_count": 0,
+            "bed_ready": False,
+            "finish_requested": False,
+            "settling_after_beat": False,
+        }
         sc.sticky[key] = state
 
+    state.setdefault("finish_requested", False)
     sim = state["sim"]
-    if run and not sim.is_settled():
-        sim.advance(steps_per_solve)
     system = sim.system
-    if sim.is_settled():
-        status = "Settled at t={:.2f}s: ".format(sim.time) + format_result(
-            analyse_pile(system, sim.emitters, center=(0.0, 0.0)))
+    finish_pressed = bool(finish_pour_button) and not state["finish_requested"]
+    if finish_pressed and not sim.is_settled():
+        active_emitters = [emitter for emitter in sim.emitters if not emitter.finished]
+        for emitter in active_emitters:
+            stop = getattr(emitter, "stop_emitting", None)
+            if callable(stop):
+                stop()
+            else:
+                # Preserve a simulation held in scriptcontext from before hot reload.
+                emitter.total_mass = emitter.emitted_mass
+        state["bed_ready"] = False
+        state["finish_requested"] = system.count > 0
+        sim._quiet_time = 0.0
+    elif finish_pressed:
+        state["bed_ready"] = True
+        state["finish_requested"] = False
+
+    settled = sim.is_settled()
+    if settled:
+        state["bed_ready"] = True
+
+    active_beats = system.active_vibration_count() > 0
+    no_grains_to_advance = system.count == 0 and not sim.emitting()
+    if not no_grains_to_advance and (
+        (run and not settled)
+        or active_beats
+        or state["settling_after_beat"]
+        or state["finish_requested"]
+    ):
+        was_vibrating = active_beats
+        sim.advance(steps_per_solve)
+        if was_vibrating:
+            sim._quiet_time = 0.0
+    active_beats = system.active_vibration_count() > 0
+    settled = sim.is_settled()
+    no_grains_to_advance = system.count == 0 and not sim.emitting()
+    if settled:
+        state["bed_ready"] = True
+        state["finish_requested"] = False
+    elif no_grains_to_advance:
+        state["finish_requested"] = False
+    if state["settling_after_beat"] and not active_beats and settled:
+        state["settling_after_beat"] = False
+
+    if active_beats:
+        status = "Vibrating: beat {}, t={:.3f}s, grains={}".format(
+            state["beat_count"], sim.time, system.count
+        )
+    elif state["finish_requested"]:
+        status = "Pour stopped; settling remaining grains at t={:.3f}s.".format(
+            sim.time
+        )
+    elif state["settling_after_beat"]:
+        status = "Settling after beat {} at t={:.3f}s, grains={}".format(
+            state["beat_count"], sim.time, system.count
+        )
+    elif settled:
+        status = "Settled at t={:.2f}s; vibration component ready. ".format(
+            sim.time
+        ) + format_result(analyse_pile(system, sim.emitters, center=(0.0, 0.0)))
+    elif no_grains_to_advance:
+        status = "Pour finished with no grains emitted; check outlet diameter and flow."
+    elif sim.emitting() and any(
+        not emitter.finished and emitter.flow_rate <= 0.0
+        for emitter in sim.emitters
+    ):
+        status = (
+            "Pour stalled: computed flow is 0 kg/s. Increase outlet diameter "
+            "or press Finish Pour."
+        )
     else:
         status = "{} t={:.3f}s, grains={}, contacts={}, flow={:.3g} kg/s".format(
             "Running" if run else "Paused", sim.time, system.count,
             system.pair_count, sim.emitters[0].flow_rate)
     spheres = grains_to_mesh(system, s) if show_spheres and system.count else None
     return grains_to_points(system, s), spheres, profile_curve(system, (0.0, 0.0), s), status
+
+
+def gh_vibrate(beat_button, actuator_points=6, pulses_per_beat=12,
+               beat_frequency=30.0, beat_intensity=3.0, beat_radius=None,
+               key="cdf_sand_pour"):
+    """
+    Trigger a localized vertical-and-radial vibration burst for the active
+    ``gh_pour`` simulation.
+
+    Place this in a separate Grasshopper Python component in the same document.
+    The key must match the key passed to ``gh_pour``. The pour component's Timer
+    recomputes and advances the shared simulation while a burst is active or
+    while stopped grains settle.
+
+    Grasshopper inputs are ``beat_button``, ``actuator_points``,
+    ``pulses_per_beat``, ``beat_frequency`` (Hz), and
+    ``beat_intensity`` (peak acceleration divided by gravity). The default
+    ``key`` is an internal sticky-state identifier and normally does not need
+    a Grasshopper input.
+    Returns (triggered, status_text).
+    """
+    _require_rhino()
+    state = sc.sticky.get(key)
+    if state is None or state.get("vibration_version") != 3:
+        return False, "Run the grain-pour component before triggering vibration."
+
+    button_key = "cdf_vibrate_button_" + str(key)
+    button_down = bool(beat_button)
+    was_down = bool(sc.sticky.get(button_key, False))
+    sc.sticky[button_key] = button_down
+
+    sim = state["sim"]
+    system = sim.system
+    if sim.is_settled():
+        state["bed_ready"] = True
+    if not button_down or was_down:
+        if sim.emitting() and any(
+            not emitter.finished and emitter.flow_rate <= 0.0
+            for emitter in sim.emitters
+        ):
+            return False, "Pour flow is 0; use Finish Pour on the grain-pour component or increase outlet diameter."
+        if sim.emitting():
+            return False, "Pour is still running; wait or use Finish Pour on the grain-pour component."
+        if system.count == 0:
+            return False, "No grains are available to vibrate."
+        if state["finish_requested"] or not state["bed_ready"]:
+            return False, "Waiting for the released grains to settle."
+        return False, "Vibration ready; press the button for a burst."
+
+    if system.count == 0:
+        return False, "Vibration ignored: there are no grains on the plane."
+    if sim.emitting():
+        if any(
+            not emitter.finished and emitter.flow_rate <= 0.0
+            for emitter in sim.emitters
+        ):
+            return False, "Pour flow is 0; use Finish Pour on the grain-pour component or increase outlet diameter."
+        return False, "Vibration ignored: wait for the pour to finish."
+    if not state["bed_ready"]:
+        return False, "Vibration ignored: wait for the grains to settle."
+
+    contacts = system.x[system.contact_count > 0, :2]
+    if len(contacts) == 0:
+        return False, "Vibration ignored: no grains are in contact with the bed."
+
+    point_count = int(actuator_points)
+    if point_count < 1:
+        raise ValueError("actuator_points must be at least 1.")
+    cycle_count = int(pulses_per_beat)
+    frequency = float(beat_frequency)
+    intensity = float(beat_intensity)
+    radius = (
+        15.0 * system.material.radius
+        if beat_radius is None
+        else float(beat_radius) / model_scale()
+    )
+    indices = sim.rng.choice(
+        len(contacts), size=point_count, replace=point_count > len(contacts)
+    )
+    points_xy = contacts[indices]
+    if not system.add_vibration_burst(
+        points_xy, frequency, intensity, cycle_count, radius
+    ):
+        return False, "Vibration ignored: the simulation has no grains."
+
+    state["beat_count"] += 1
+    state["settling_after_beat"] = True
+    sim._quiet_time = 0.0
+    return True, "Triggered vibration burst {}.".format(state["beat_count"])
 
